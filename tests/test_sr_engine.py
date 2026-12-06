@@ -403,3 +403,32 @@ def test_tile_geometry_is_logged_once_per_distinct_shape(caplog):
     # tile 32 with overlap 10 -> stride 22: 3x3 for 64x64, 5x3 for 96x64.
     assert "9 块（3 行 x 3 列" in geometry_lines[0]
     assert "15 块（5 行 x 3 列" in geometry_lines[1]
+
+
+def test_directml_provider_pins_the_discrete_adapter(monkeypatch):
+    from app.core import sr_engine
+
+    monkeypatch.setattr(sr_engine, "preferred_directml_device_index", lambda: 0)
+    engine = OnnxEngine(Backend.DIRECTML)
+
+    assert engine._providers_for_backend() == [
+        ("DmlExecutionProvider", {"device_id": "0"})
+    ]
+
+
+def test_directml_provider_keeps_runtime_default_without_discrete_gpu(monkeypatch):
+    from app.core import sr_engine
+
+    monkeypatch.setattr(sr_engine, "preferred_directml_device_index", lambda: None)
+    engine = OnnxEngine(Backend.DIRECTML)
+
+    assert engine._providers_for_backend() == ["DmlExecutionProvider"]
+
+
+def test_non_directml_provider_is_not_device_pinned(monkeypatch):
+    from app.core import sr_engine
+
+    monkeypatch.setattr(sr_engine, "preferred_directml_device_index", lambda: 0)
+    engine = OnnxEngine(Backend.CPU)
+
+    assert engine._providers_for_backend() == ["CPUExecutionProvider"]

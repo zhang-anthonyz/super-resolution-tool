@@ -46,6 +46,39 @@ def test_find_discrete_gpu_returns_largest_discrete():
     assert find_discrete_gpu([integrated]) is None
 
 
+def test_pick_directml_adapter_returns_raw_index_of_largest_discrete():
+    from app.core.environment_checker import _pick_directml_adapter
+
+    dgpu = make_gpu(dedicated_vram_bytes=20 * 1024**3, name="RX 7900 XT")
+    dgpu_dup = make_gpu(dedicated_vram_bytes=20 * 1024**3, name="RX 7900 XT")
+    igpu = make_gpu(
+        vendor=GpuVendor.AMD,
+        gpu_type=GpuType.INTEGRATED,
+        dedicated_vram_bytes=512 * 1024**2,
+        name="AMD Radeon(TM) Graphics",
+    )
+    software = make_gpu(
+        vendor=GpuVendor.UNKNOWN,
+        gpu_type=GpuType.INTEGRATED,
+        dedicated_vram_bytes=0,
+        name="Microsoft Basic Render Driver",
+    )
+
+    # Raw DXGI order mirrors the real machine: dGPU, iGPU, dGPU duplicate, WARP.
+    adapters = [(0, dgpu), (1, igpu), (2, dgpu_dup), (3, software)]
+    chosen = _pick_directml_adapter(adapters)
+    assert chosen is not None
+    assert chosen[0] == 0
+    assert chosen[1] is dgpu
+
+    # The largest discrete adapter wins even when it is not first.
+    small = make_gpu(dedicated_vram_bytes=8 * 1024**3, name="Small GPU")
+    large = make_gpu(dedicated_vram_bytes=20 * 1024**3, name="Large GPU")
+    assert _pick_directml_adapter([(0, small), (1, large)])[0] == 1
+
+    assert _pick_directml_adapter([(0, igpu), (1, software)]) is None
+
+
 def test_gpu_info_dedicated_vram_gb_conversion():
     gpu = make_gpu(dedicated_vram_bytes=24 * 1024**3)
     assert gpu.dedicated_vram_gb == 24.0

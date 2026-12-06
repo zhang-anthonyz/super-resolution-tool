@@ -26,6 +26,7 @@ from ctypes import (
     cast,
 )
 from dataclasses import replace
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
@@ -210,8 +211,12 @@ def _release_com(interface: c_void_p) -> None:
         logger.debug("释放 COM 接口失败", exc_info=True)
 
 
-def _detect_gpus_via_dxgi() -> list[GpuInfo]:
-    """用 DXGI 枚举所有适配器，返回精确显存和厂商信息。"""
+def _detect_gpus_via_dxgi_with_index() -> list[tuple[int, GpuInfo]]:
+    """用 DXGI 枚举所有适配器，返回原始适配器索引与显卡信息。
+
+    原始索引必须保留：ONNX Runtime 的 DirectML ``device_id`` 按 DXGI 的
+    原始枚举顺序编号，去重后的显卡列表无法再还原该索引。
+    """
     if sys.platform != "win32":
         return []
 
@@ -237,7 +242,7 @@ def _detect_gpus_via_dxgi() -> list[GpuInfo]:
         WINFUNCTYPE(c_long, c_void_p, c_uint, POINTER(c_void_p)),
     )
 
-    gpus: list[GpuInfo] = []
+    adapters: list[tuple[int, GpuInfo]] = []
     try:
         for index in range(64):
             adapter = c_void_p()
@@ -264,14 +269,17 @@ def _detect_gpus_via_dxgi() -> list[GpuInfo]:
 
                 gpu_type = _classify_gpu_type(vendor, name, dedicated_bytes)
 
-                gpus.append(
-                    GpuInfo(
-                        vendor=vendor,
-                        name=name or "Unknown GPU",
-                        type=gpu_type,
-                        dedicated_vram_bytes=dedicated_bytes,
-                        vendor_id=vendor_id,
-                        device_id=device_id,
+                adapters.append(
+                    (
+                        index,
+                        GpuInfo(
+                            vendor=vendor,
+                            name=name or "Unknown GPU",
+                            type=gpu_type,
+                            dedicated_vram_bytes=dedicated_bytes,
+                            vendor_id=vendor_id,
+                            device_id=device_id,
+                        ),
                     )
                 )
             finally:
@@ -279,7 +287,12 @@ def _detect_gpus_via_dxgi() -> list[GpuInfo]:
     finally:
         _release_com(factory)
 
-    return gpus
+    return adapters
+
+
+def _detect_gpus_via_dxgi() -> list[GpuInfo]:
+    """用 DXGI 枚举所有适配器，返回精确显存和厂商信息。"""
+    return [gpu for _, gpu in _detect_gpus_via_dxgi_with_index()]
 
 
 def _is_intel_discrete_name(name: str) -> bool:
@@ -498,6 +511,50 @@ def find_discrete_gpu(gpus: list[GpuInfo]) -> Optional[GpuInfo]:
     if not discrete:
         return None
     return max(discrete, key=lambda g: g.dedicated_vram_bytes)
+
+
+def _pick_directml_adapter(
+    adapters: list[tuple[int, GpuInfo]],
+) -> Optional[tuple[int, GpuInfo]]:
+    """从原始 DXGI 适配器列表里选出显存最大的独显。"""
+    discrete = [
+        (index, gpu) for index, gpu in adapters if gpu.type == GpuType.DISCRETE
+    ]
+    if not discrete:
+        return None
+    return max(discrete, key=lambda item: item[1].dedicated_vram_bytes)
+
+
+@lru_cache(maxsize=1)
+def preferred_directml_device_index() -> Optional[int]:
+    """返回 DirectML 应使用的独显原始 DXGI 索引；无法判定时返回 None。
+
+    ONNX Runtime 的 DirectML EP 在未指定 ``device_id`` 时使用运行时的默认
+    设备。混合显卡机器上该默认值不一定是独显：本机在 2026-12-04 的 AMD
+    驱动更新后，裸 ``DmlExecutionProvider`` 落到了核显，512px tile 从约
+    13ms 退化到约 1.5s。显式传入这里算出的索引即可固定到独显。
+
+    返回 None 时调用方应沿用裸 provider（保持旧行为），而不是猜测一个索引。
+    """
+    try:
+        adapters = _detect_gpus_via_dxgi_with_index()
+    except Exception:
+        logger.warning("DirectML 适配器枚举失败，沿用运行时默认设备", exc_info=True)
+        return None
+
+    chosen = _pick_directml_adapter(adapters)
+    if chosen is None:
+        logger.warning("未找到独显适配器，沿用运行时默认设备")
+        return None
+
+    index, gpu = chosen
+    logger.info(
+        "DirectML 设备：适配器 %s（%s，%.1f GB 显存）",
+        index,
+        gpu.name,
+        gpu.dedicated_vram_gb,
+    )
+    return index
 
 
 def check_environment() -> GpuInfo:

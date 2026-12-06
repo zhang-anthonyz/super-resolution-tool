@@ -17,6 +17,7 @@ from PIL import Image
 # 解除 Pillow 解压炸弹限制（超分需要读写大图）
 Image.MAX_IMAGE_PIXELS = None
 
+from .environment_checker import preferred_directml_device_index
 from .paths import app_root
 from .runtime_capabilities import (
     load_onnxruntime_for_backend,
@@ -331,6 +332,12 @@ class OnnxEngine(SuperResEngine):
         provider = provider_for_backend(self.backend)
         if provider is None:
             raise ValueError(f"不支持的 ONNX Runtime 后端: {self.backend}")
+        if self.backend == Backend.DIRECTML:
+            device_index = preferred_directml_device_index()
+            if device_index is not None:
+                # Bare DmlExecutionProvider lets the runtime pick its default
+                # device; on hybrid machines that can silently be the iGPU.
+                return [(provider, {"device_id": str(device_index)})]
         return [provider]
 
     def upscale_image(self, image, scale=4, progress_cb=None, denoise_strength: float = 0.5):
